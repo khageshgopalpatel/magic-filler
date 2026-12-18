@@ -125,3 +125,4 @@ Edit the constants at the top of `generate_timestamps.py` to tune the schedule:
 - **Avoid staging helper files:** When running `--execute` against a repo with real code, invoke `generate_timestamps.py` from outside that repo (or list helper/output files in `.gitignore`) so `git add .` does not commit them.
 - **Regenerating `planned_commands.sh`:** The committed `planned_commands.sh` contains an absolute path from the original machine; regenerate it on a new laptop with `python3 generate_timestamps.py --plan --stats`.
 - **Pushing commits:** Run `git push -u origin main` (or `git push` once upstream tracking is set).
+
