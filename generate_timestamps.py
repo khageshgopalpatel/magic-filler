@@ -227,11 +227,52 @@ def has_staged_changes() -> bool:
     return res.returncode == 1
 
 
-def build_commit_commands(msg: str, commit_dt: str, script_path: str) -> list[str]:
+def load_messages(path: Path) -> list[str]:
+    """Read non-empty stripped commit messages (one per line) from path."""
+    if not path.is_file():
+        print(f"Error: Messages file not found: {path}", file=sys.stderr)
+        sys.exit(1)
+
+    messages = [
+        line.strip()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if not messages:
+        print(f"Error: Messages file is empty: {path}", file=sys.stderr)
+        sys.exit(1)
+    return messages
+
+
+def filter_unused_messages(
+    messages: list[str],
+    used_messages: list[str],
+) -> list[str]:
+    """Return unique messages (case-insensitive) not yet present in used_messages."""
+    seen = {m.lower() for m in used_messages}
+    unused: list[str] = []
+    for msg in messages:
+        key = msg.lower()
+        if key not in seen:
+            seen.add(key)
+            unused.append(msg)
+    return unused
+
+
+def build_commit_commands(
+    msg: str,
+    commit_dt: str,
+    script_path: str,
+    extra_exclude: list[str] | None = None,
+) -> list[str]:
     """Build the exact shell commands for one backdated commit."""
+    exclude_paths = [script_path] + [
+        p for p in (extra_exclude or []) if p != script_path
+    ]
+    quoted_excludes = " ".join(shlex.quote(p) for p in exclude_paths)
     return [
         "git add .",
-        f"git reset -q HEAD -- {shlex.quote(script_path)}",
+        f"git reset -q HEAD -- {quoted_excludes}",
         (
             f"GIT_COMMITTER_DATE={shlex.quote(commit_dt)} "
             f"git commit --no-verify --date={shlex.quote(commit_dt)} "
@@ -244,6 +285,7 @@ def write_commands_file(
     output_path: Path,
     entries: list[tuple[int, int, str, str]],
     append: bool = False,
+    extra_exclude: list[str] | None = None,
 ) -> None:
     """Write planned commit command blocks to output_path without running them.
 
@@ -265,7 +307,9 @@ def write_commands_file(
 
     for slot_num, total_slots, commit_dt, msg in entries:
         lines.append(f"# [{slot_num}/{total_slots}] {commit_dt}")
-        lines.extend(build_commit_commands(msg, commit_dt, SCRIPT_PATH))
+        lines.extend(
+            build_commit_commands(msg, commit_dt, SCRIPT_PATH, extra_exclude=extra_exclude)
+        )
         lines.append("")
 
     content = "\n".join(lines)
@@ -290,9 +334,18 @@ def parse_args() -> argparse.Namespace:
         help="Optional unique commit message. Dry-run writes commands to a file unless --execute is set.",
     )
     parser.add_argument(
+        "--messages-file",
+        type=Path,
+        default=None,
+        help=(
+            "Optional file containing unique commit messages (one per line). "
+            "Uses unused messages automatically in --plan, dry-run, and --execute modes."
+        ),
+    )
+    parser.add_argument(
         "--execute",
         action="store_true",
-        help="Actually run the git commit commands for the next scheduled slot (requires a commit message).",
+        help="Actually run the git commit commands for the next scheduled slot (requires message or --messages-file).",
     )
     parser.add_argument(
         "--plan",
@@ -341,6 +394,7 @@ def print_stats(stats: dict[str, object], to_stdout: bool) -> None:
 def handle_plan(args: argparse.Namespace) -> None:
     state, stats = load_state(seed=args.seed, persist=False)
     schedule: list[str] = state["schedule"]  # type: ignore[assignment]
+    used_messages: list[str] = state["used_messages"]  # type: ignore[assignment]
     start_idx: int = state["index"]  # type: ignore[assignment]
     total = len(schedule)
 
@@ -352,12 +406,35 @@ def handle_plan(args: argparse.Namespace) -> None:
         )
         sys.exit(1)
 
+    remaining = total - start_idx
+    extra_exclude: list[str] | None = None
+    if args.messages_file is not None:
+        unused = filter_unused_messages(load_messages(args.messages_file), used_messages)
+        if len(unused) < remaining:
+            print(
+                f"Error: Not enough unused unique messages in {args.messages_file}: "
+                f"need {remaining}, found {len(unused)}.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        messages_for_plan = unused[:remaining]
+        extra_exclude = [os.path.normpath(str(args.messages_file))]
+    else:
+        messages_for_plan = [
+            f"<unique commit message {i + 1}>" for i in range(start_idx, total)
+        ]
+
     output_path = args.output or DEFAULT_COMMANDS_FILE
     entries = [
-        (i + 1, total, schedule[i], f"<unique commit message {i + 1}>")
-        for i in range(start_idx, total)
+        (start_idx + offset + 1, total, schedule[start_idx + offset], msg)
+        for offset, msg in enumerate(messages_for_plan)
     ]
-    write_commands_file(output_path, entries, append=args.append)
+    write_commands_file(
+        output_path,
+        entries,
+        append=args.append,
+        extra_exclude=extra_exclude,
+    )
     print(
         f"Wrote {len(entries)} planned commit command blocks "
         f"(slots {start_idx + 1}..{total}) to {output_path}. No commands were executed."
@@ -367,26 +444,26 @@ def handle_plan(args: argparse.Namespace) -> None:
 
 
 def handle_commit(args: argparse.Namespace) -> None:
-    msg = args.message.strip() if args.message is not None else ""
-    if not msg:
-        print(
-            f'Usage: python3 {SCRIPT_PATH} "<unique commit message>" [--execute] [--output FILE]',
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
     if args.execute and not os.path.isdir(".git"):
         print("Error: Must be run from the repository root.", file=sys.stderr)
         sys.exit(1)
+
+    if args.messages_file is None:
+        msg = args.message.strip() if args.message is not None else ""
+        if not msg:
+            print(
+                f'Usage: python3 {SCRIPT_PATH} ("<unique commit message>" | --messages-file FILE) '
+                f"[--execute] [--output FILE]",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    else:
+        msg = ""
 
     state, stats = load_state(seed=args.seed, persist=args.execute)
     used_messages: list[str] = state["used_messages"]  # type: ignore[assignment]
     schedule: list[str] = state["schedule"]  # type: ignore[assignment]
     idx: int = state["index"]  # type: ignore[assignment]
-
-    if msg.lower() in {m.lower() for m in used_messages}:
-        print(f"Error: Duplicate commit message rejected: '{msg}'", file=sys.stderr)
-        sys.exit(1)
 
     if idx >= len(schedule):
         print(
@@ -394,6 +471,21 @@ def handle_commit(args: argparse.Namespace) -> None:
             f"{START_DATE.isoformat()}..{END_DATE.isoformat()} are exhausted.",
             file=sys.stderr,
         )
+        sys.exit(1)
+
+    extra_exclude: list[str] | None = None
+    if args.messages_file is not None:
+        unused = filter_unused_messages(load_messages(args.messages_file), used_messages)
+        if not unused:
+            print(
+                f"Error: No unused unique messages left in {args.messages_file}.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        msg = unused[0]
+        extra_exclude = [os.path.normpath(str(args.messages_file))]
+    elif msg.lower() in {m.lower() for m in used_messages}:
+        print(f"Error: Duplicate commit message rejected: '{msg}'", file=sys.stderr)
         sys.exit(1)
 
     commit_dt = schedule[idx]
@@ -404,19 +496,23 @@ def handle_commit(args: argparse.Namespace) -> None:
             output_path,
             [(idx + 1, len(schedule), commit_dt, msg)],
             append=args.append,
+            extra_exclude=extra_exclude,
         )
         print(
             f"Dry run: wrote commands for slot [{idx + 1}/{len(schedule)}] at "
-            f"{commit_dt} to {output_path}. No commands were executed."
+            f"{commit_dt} to {output_path} with message: {msg!r}. No commands were executed."
         )
         if args.stats and stats is not None:
             print_stats(stats, to_stdout=True)
         return
 
-    # Stage all working directory changes, excluding this helper script itself.
+    # Stage all working directory changes, excluding this helper script (and messages file).
+    exclude_paths = [SCRIPT_PATH] + [
+        p for p in (extra_exclude or []) if p != SCRIPT_PATH
+    ]
     subprocess.run(["git", "add", "."], check=True)
     subprocess.run(
-        ["git", "reset", "-q", "HEAD", "--", SCRIPT_PATH],
+        ["git", "reset", "-q", "HEAD", "--", *exclude_paths],
         stderr=subprocess.DEVNULL,
     )
 
@@ -449,10 +545,17 @@ def handle_commit(args: argparse.Namespace) -> None:
 def main() -> None:
     args = parse_args()
 
-    if args.execute and args.message is None:
+    if args.message is not None and args.messages_file is not None:
         print(
-            f'Error: --execute requires a commit message.\n'
-            f'Usage: python3 {SCRIPT_PATH} "<unique commit message>" --execute',
+            "Error: Pass either a commit message or --messages-file, not both.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if args.execute and args.message is None and args.messages_file is None:
+        print(
+            "Error: --execute requires a commit message or --messages-file.\n"
+            f'Usage: python3 {SCRIPT_PATH} ("<unique commit message>" | --messages-file FILE) --execute',
             file=sys.stderr,
         )
         sys.exit(1)
@@ -468,7 +571,7 @@ def main() -> None:
         handle_plan(args)
         return
 
-    if args.message is not None:
+    if args.message is not None or args.messages_file is not None:
         handle_commit(args)
         return
 

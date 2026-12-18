@@ -63,11 +63,14 @@ Does **not** run any `git` commands and does **not** create or modify `.git/back
 # Write the full schedule of planned commands to planned_commands.sh
 python3 generate_timestamps.py --plan --stats
 
-# Write to a custom file with a reproducible seed
-python3 generate_timestamps.py --plan --seed 42 --output ../my_plan.sh --stats
+# Write the full schedule using messages from commit_messages.txt
+python3 generate_timestamps.py --plan --messages-file commit_messages.txt --seed 42 --output ../my_plan.sh --stats
 
-# Dry-run just the next single commit slot
+# Dry-run just the next single commit slot (manual message)
 python3 generate_timestamps.py "feat: your unique commit message"
+
+# Dry-run the next unused message from commit_messages.txt
+python3 generate_timestamps.py --messages-file commit_messages.txt
 
 # Append another dry-run slot to an existing file
 python3 generate_timestamps.py "fix: another unique message" --append --output ../my_plan.sh
@@ -78,14 +81,18 @@ python3 generate_timestamps.py "fix: another unique message" --append --output .
 Run from the root of the target Git repository (must contain `.git/`):
 
 ```bash
+# Option 1: Pass a commit message manually
 python3 /path/to/magic-filler/generate_timestamps.py "feat: your unique commit message" --execute
+
+# Option 2: Automatically pick the next unused message from commit_messages.txt
+python3 /path/to/magic-filler/generate_timestamps.py --messages-file /path/to/magic-filler/commit_messages.txt --execute
 ```
 
 What `--execute` does:
 
 1. Loads `.git/backdate_state.json` (or creates it on the first run using `generate_timestamps()`).
-2. Rejects duplicate commit messages (case-insensitive) and exits if all scheduled slots are exhausted.
-3. Stages working-directory changes (`git add .`) and unstages the script itself (`git reset -q HEAD -- <script>`).
+2. Uses your positional message (rejecting duplicates case-insensitively), or with `--messages-file`, picks the first unused line not already in `used_messages`. Exits cleanly if all scheduled slots or messages are exhausted.
+3. Stages working-directory changes (`git add .`) and unstages the script itself (plus the messages file, if `--messages-file` is passed).
 4. Fails cleanly if no staged changes remain.
 5. Commits with `GIT_COMMITTER_DATE` and `--date=<slot>` using `--no-verify`.
 6. Increments `index`, records the message in `used_messages`, and saves `.git/backdate_state.json`.
@@ -111,7 +118,8 @@ Edit the constants at the top of `generate_timestamps.py` to tune the schedule:
 | Flag / Arg | Description |
 | --- | --- |
 | `message` | Optional unique commit message (dry-run by default unless `--execute` is set) |
-| `--execute` | Execute the git commit for the next scheduled slot (requires `message`) |
+| `--messages-file PATH` | Read unique commit messages (one per line) and pick unused ones automatically (cannot be combined with positional `message`) |
+| `--execute` | Execute the git commit for the next scheduled slot (requires `message` or `--messages-file`) |
 | `--plan` | Write planned commands for all remaining slots without executing them |
 | `--append` | Append to the commands output file instead of overwriting it |
 | `--seed INT` | Optional random seed for reproducible output |
