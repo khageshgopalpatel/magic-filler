@@ -6,7 +6,8 @@ Uses only the Python 3 standard library and `git` — no `pip install` required.
 
 ## Repository Contents
 
-- `generate_timestamps.py` — single-file timestamp generator, dry-run planner, and backdated commit runner.
+- `backfill_commits.py` — standalone single script that reads `commit_messages.txt` and generates/executes **481+ unique empty backdated commits** in one run.
+- `generate_timestamps.py` — single-file timestamp generator, dry-run planner, and backdated commit runner (for commits with real file changes).
 - `commit_messages.txt` — pre-generated list of 571 unique commit messages.
 - `planned_commands.sh` — example generated dry-run shell command schedule (note: generated from an earlier run before the density update and references the original laptop's absolute path).
 - `README.md` — setup and usage guide (this file).
@@ -97,6 +98,40 @@ What `--execute` does:
 5. Commits with `GIT_COMMITTER_DATE` and `--date=<slot>` using `--no-verify`.
 6. Increments `index`, records the message in `used_messages`, and saves `.git/backdate_state.json`.
 
+### D. Generate 481+ empty backdated commits in one run (`backfill_commits.py`)
+
+`backfill_commits.py` is standalone (does not require `generate_timestamps.py`), reads unique messages from `commit_messages.txt` next to the script by default, resamples until it lands between **481 and 571** commits, and runs in **dry-run mode** unless `--execute` is passed.
+
+```bash
+# Preview schedule stats and first/last commits (no git commands executed)
+python3 backfill_commits.py
+
+# Reproducible dry run + export exact runnable shell script
+python3 backfill_commits.py --seed 42 --output generated_backfill.sh
+
+# Run the generated .sh file directly (stops on first error with -e)
+bash -e generated_backfill.sh
+
+# Or execute directly in the current git repo (no intermediate .sh needed)
+python3 backfill_commits.py --execute
+
+# Execute in another git repo and push afterward
+python3 backfill_commits.py --repo /path/to/repo --execute --push
+```
+
+#### `backfill_commits.py` flags
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--messages-file PATH` | `commit_messages.txt` (beside script) | File with unique commit messages (one per line) |
+| `--min-commits INT` | `481` | Minimum number of commits to generate (`> 480`) |
+| `--max-commits INT` | Unique message count | Maximum number of commits to generate |
+| `--seed INT` | Random | Optional seed for reproducible timestamps |
+| `--output PATH` | None | Write planned `git commit --allow-empty` commands to a `.sh` file |
+| `--repo PATH` | `.` | Target Git repository root for `--execute` |
+| `--execute` | Off (dry run) | Create the empty backdated commits in `--repo` |
+| `--push` | Off | Run `git push` after `--execute` completes (requires `--execute`) |
+
 ## Configuration
 
 Edit the constants at the top of `generate_timestamps.py` to tune the schedule:
@@ -113,7 +148,7 @@ Edit the constants at the top of `generate_timestamps.py` to tune the schedule:
 | `MAX_CONSECUTIVE_SKIPS` | `2` | Maximum consecutive skipped working days |
 | `PUBLIC_HOLIDAYS` | 14 entries (Jan–Oct 2026) | Always skipped (checked before weekend logic) |
 
-## CLI Reference
+## `generate_timestamps.py` CLI Reference
 
 | Flag / Arg | Description |
 | --- | --- |
@@ -133,4 +168,5 @@ Edit the constants at the top of `generate_timestamps.py` to tune the schedule:
 - **Avoid staging helper files:** When running `--execute` against a repo with real code, invoke `generate_timestamps.py` from outside that repo (or list helper/output files in `.gitignore`) so `git add .` does not commit them.
 - **Regenerating `planned_commands.sh`:** The committed `planned_commands.sh` contains an absolute path from the original machine; regenerate it on a new laptop with `python3 generate_timestamps.py --plan --stats`.
 - **Pushing commits:** Run `git push -u origin main` (or `git push` once upstream tracking is set).
+- **`planned_commands.sh` vs `generated_backfill.sh`:** The committed `planned_commands.sh` runs `git add .` + `git commit` **without** `--allow-empty`, so commits #2–#571 fail unless code changes between commits. For a `.sh` file you can execute straight through with `bash -e`, generate it with `python3 backfill_commits.py --output generated_backfill.sh` (which uses `--allow-empty`).
 
