@@ -46,12 +46,12 @@ TIMESTAMP_COUNTS = [2, 3, 4, 5]
 TIMESTAMP_COUNT_WEIGHTS = [35, 35, 18, 12]
 
 # Probability of including a Saturday or Sunday (non-holiday).
-WEEKEND_INCLUDE_PROB = 0.20
+WEEKEND_INCLUDE_PROB = 0.12
 
 # Probability of skipping a working day when the previous working day was active.
-SKIP_DAY_PROB = 0.15
+SKIP_DAY_PROB = 0.28
 # Probability of skipping a 2nd consecutive working day (never exceeds 2).
-SECOND_CONSECUTIVE_SKIP_PROB = 0.25
+SECOND_CONSECUTIVE_SKIP_PROB = 0.35
 MAX_CONSECUTIVE_SKIPS = 2
 
 # Backdated commit defaults.
