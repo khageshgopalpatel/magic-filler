@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+"""Generate random working-day timestamps (Jan-Oct 2026) and backdated git commits.
+
+Rules:
+- Skips Saturdays, Sundays, and listed public holidays.
+- Deliberately skips some working days, occasionally 2 consecutive working
+  days, but never more than 2 consecutive working days in a row.
+- For each active day, generates 2 to 5 unique, sorted timestamps (weighted
+  toward 2-3) between 09:00:00 and 23:30:00 inclusive.
+- Uses only the Python standard library.
+
+Modes:
+- No commit message: prints generated ISO 8601 timestamps (or writes to --output).
+- --plan: writes the full schedule of planned git commands to a file without
+  running them.
+- "<commit message>": dry-run by default; writes the exact git commands for the
+  next scheduled slot to a file without running them.
+- "<commit message>" --execute: stages changes and runs the backdated commit,
+  persisting progress in .git/backdate_state.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import shlex
+import subprocess
+import sys
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+
+# --- Configuration -----------------------------------------------------------
+
+START_DATE = date(2026, 1, 1)
+END_DATE = date(2026, 10, 31)
+
+START_TIME = time(9, 0, 0)
+END_TIME = time(23, 30, 0)
+TIMEZONE = timezone(timedelta(hours=5, minutes=30))  # IST (+05:30)
+
+# Timestamp counts per active day (min 2, max 5), weighted toward 2-3.
+TIMESTAMP_COUNTS = [2, 3, 4, 5]
+TIMESTAMP_COUNT_WEIGHTS = [35, 35, 18, 12]
+
+# Probability of skipping a working day when the previous working day was active.
+SKIP_DAY_PROB = 0.15
+# Probability of skipping a 2nd consecutive working day (never exceeds 2).
+SECOND_CONSECUTIVE_SKIP_PROB = 0.25
+MAX_CONSECUTIVE_SKIPS = 2
+
+# Backdated commit defaults.
+STATE_FILE = Path(".git") / "backdate_state.json"
+DEFAULT_COMMANDS_FILE = Path("planned_commands.sh")
+SCRIPT_PATH = os.path.normpath(__file__)
+
+# 2026 Indian Central Government gazetted holidays (Jan-Oct).
+# Edit this dictionary to match your country/region.
+# Note: Islamic holiday dates are tentative and subject to moon sighting.
+PUBLIC_HOLIDAYS: dict[date, str] = {
+    date(2026, 1, 26): "Republic Day",
+    date(2026, 3, 4): "Holi",
+    date(2026, 3, 21): "Id-ul-Fitr",
+    date(2026, 3, 26): "Ram Navami",
+    date(2026, 3, 31): "Mahavir Jayanti",
+    date(2026, 4, 3): "Good Friday",
+    date(2026, 5, 1): "Buddha Purnima",
+    date(2026, 5, 27): "Id-ul-Zuha (Bakrid)",
+    date(2026, 6, 26): "Muharram",
+    date(2026, 8, 15): "Independence Day",
+    date(2026, 8, 26): "Milad-un-Nabi",
+    date(2026, 9, 4): "Janmashtami",
+    date(2026, 10, 2): "Mahatma Gandhi's Birthday",
+    date(2026, 10, 20): "Dussehra (Vijayadashami)",
+}
+
+
+def generate_day_timestamps(day: date, rng: random.Random) -> list[datetime]:
+    """Generate 2-5 unique sorted timestamps for a single day."""
+    count = rng.choices(TIMESTAMP_COUNTS, weights=TIMESTAMP_COUNT_WEIGHTS, k=1)[0]
+
+    start_seconds = (
+        START_TIME.hour * 3600 + START_TIME.minute * 60 + START_TIME.second
+    )
+    end_seconds = END_TIME.hour * 3600 + END_TIME.minute * 60 + END_TIME.second
+
+    chosen_seconds = sorted(rng.sample(range(start_seconds, end_seconds + 1), count))
+    base = datetime.combine(day, time(0, 0, 0), tzinfo=TIMEZONE)
+    return [base + timedelta(seconds=s) for s in chosen_seconds]
+
+
+def generate_timestamps(
+    start_date: date = START_DATE,
+    end_date: date = END_DATE,
+    holidays: dict[date, str] | None = None,
+    seed: int | None = None,
+) -> tuple[list[datetime], dict[str, object]]:
+    """Generate timestamps across the date range and return (timestamps, stats)."""
+    if holidays is None:
+        holidays = PUBLIC_HOLIDAYS
+
+    rng = random.Random(seed)
+    timestamps: list[datetime] = []
+
+    consecutive_skips = 0
+    stats = {
+        "total_days": 0,
+        "weekends_skipped": 0,
+        "holidays_skipped": 0,
+        "working_days": 0,
+        "active_days": 0,
+        "deliberately_skipped_days": 0,
+        "single_skip_runs": 0,
+        "double_skip_runs": 0,
+        "max_consecutive_skips": 0,
+        "count_distribution": {c: 0 for c in TIMESTAMP_COUNTS},
+    }
+
+    current = start_date
+    while current <= end_date:
+        stats["total_days"] += 1
+
+        if current.weekday() >= 5:  # Saturday=5, Sunday=6
+            stats["weekends_skipped"] += 1
+            current += timedelta(days=1)
+            continue
+
+        if current in holidays:
+            stats["holidays_skipped"] += 1
+            current += timedelta(days=1)
+            continue
+
+        stats["working_days"] += 1
+
+        should_skip = False
+        if consecutive_skips == 0:
+            should_skip = rng.random() < SKIP_DAY_PROB
+        elif consecutive_skips < MAX_CONSECUTIVE_SKIPS:
+            should_skip = rng.random() < SECOND_CONSECUTIVE_SKIP_PROB
+        else:
+            should_skip = False
+
+        if should_skip:
+            consecutive_skips += 1
+            stats["deliberately_skipped_days"] += 1
+            if consecutive_skips > stats["max_consecutive_skips"]:
+                stats["max_consecutive_skips"] = consecutive_skips
+        else:
+            if consecutive_skips == 1:
+                stats["single_skip_runs"] += 1
+            elif consecutive_skips == 2:
+                stats["double_skip_runs"] += 1
+            consecutive_skips = 0
+
+            day_ts = generate_day_timestamps(current, rng)
+            timestamps.extend(day_ts)
+            stats["active_days"] += 1
+            stats["count_distribution"][len(day_ts)] += 1
+
+        current += timedelta(days=1)
+
+    # Record any trailing skip run at the end of the range.
+    if consecutive_skips == 1:
+        stats["single_skip_runs"] += 1
+    elif consecutive_skips == 2:
+        stats["double_skip_runs"] += 1
+
+    stats["total_timestamps"] = len(timestamps)
+    return timestamps, stats
+
+
+def format_git_timestamp(ts: datetime) -> str:
+    """Format a timezone-aware datetime as 'YYYY-MM-DD HH:MM:SS +HHMM' for git."""
+    return ts.strftime("%Y-%m-%d %H:%M:%S %z")
+
+
+def build_schedule(seed: int | None = None) -> tuple[list[str], dict[str, object]]:
+    """Build a chronological git-formatted timestamp schedule from Jan-Oct 2026."""
+    timestamps, stats = generate_timestamps(seed=seed)
+    schedule = [format_git_timestamp(ts) for ts in timestamps]
+    return schedule, stats
+
+
+def load_state(
+    seed: int | None = None,
+    persist: bool = False,
+) -> tuple[dict[str, object], dict[str, object] | None]:
+    """Load commit state from .git/backdate_state.json or generate a new schedule.
+
+    Only persists a newly created state file when persist=True.
+    """
+    if STATE_FILE.exists():
+        with STATE_FILE.open("r", encoding="utf-8") as f:
+            return json.load(f), None
+
+    schedule, stats = build_schedule(seed=seed)
+    state: dict[str, object] = {
+        "schedule": schedule,
+        "index": 0,
+        "used_messages": [],
+    }
+    if persist:
+        save_state(state)
+    return state, stats
+
+
+def save_state(state: dict[str, object]) -> None:
+    with STATE_FILE.open("w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+
+
+def has_staged_changes() -> bool:
+    res = subprocess.run(["git", "diff", "--cached", "--quiet"])
+    return res.returncode == 1
+
+
+def build_commit_commands(msg: str, commit_dt: str, script_path: str) -> list[str]:
+    """Build the exact shell commands for one backdated commit."""
+    return [
+        "git add .",
+        f"git reset -q HEAD -- {shlex.quote(script_path)}",
+        (
+            f"GIT_COMMITTER_DATE={shlex.quote(commit_dt)} "
+            f"git commit --no-verify --date={shlex.quote(commit_dt)} "
+            f"-m {shlex.quote(msg)}"
+        ),
+    ]
+
+
+def write_commands_file(
+    output_path: Path,
+    entries: list[tuple[int, int, str, str]],
+    append: bool = False,
+) -> None:
+    """Write planned commit command blocks to output_path without running them.
+
+    Each entry is (slot_number_1_based, total_slots, commit_dt, commit_message).
+    """
+    lines: list[str] = []
+    if not append or not output_path.exists():
+        lines.extend(
+            [
+                "#!/usr/bin/env bash",
+                "# Planned backdated git commit commands (dry run - NOT executed).",
+                f"# Schedule range: {START_DATE.isoformat()}..{END_DATE.isoformat()}",
+                f"# Entries written: {len(entries)}",
+                "",
+            ]
+        )
+    elif output_path.stat().st_size > 0:
+        lines.append("")
+
+    for slot_num, total_slots, commit_dt, msg in entries:
+        lines.append(f"# [{slot_num}/{total_slots}] {commit_dt}")
+        lines.extend(build_commit_commands(msg, commit_dt, SCRIPT_PATH))
+        lines.append("")
+
+    content = "\n".join(lines)
+    if append and output_path.exists():
+        with output_path.open("a", encoding="utf-8") as f:
+            f.write(content)
+    else:
+        output_path.write_text(content, encoding="utf-8")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Generate random working-day timestamps (Jan-Oct 2026) and plan or "
+            "execute backdated git commits using those timestamps."
+        )
+    )
+    parser.add_argument(
+        "message",
+        nargs="?",
+        default=None,
+        help="Optional unique commit message. Dry-run writes commands to a file unless --execute is set.",
+    )
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="Actually run the git commit commands for the next scheduled slot (requires a commit message).",
+    )
+    parser.add_argument(
+        "--plan",
+        action="store_true",
+        help="Write planned git commands for all generated timestamps to a file without running them.",
+    )
+    parser.add_argument(
+        "--append",
+        action="store_true",
+        help="Append to the commands output file instead of overwriting it.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional random seed for reproducible output.",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Timestamp output format when neither message nor --plan is given (default: text).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help=(
+            f"Output file path (timestamps in generator mode; defaults to "
+            f"{DEFAULT_COMMANDS_FILE} in --plan or commit dry-run mode)."
+        ),
+    )
+    parser.add_argument(
+        "--stats",
+        action="store_true",
+        help="Print summary statistics to stderr (or stdout when writing to a file).",
+    )
+    return parser.parse_args()
+
+
+def print_stats(stats: dict[str, object], to_stdout: bool) -> None:
+    stream = sys.stdout if to_stdout else sys.stderr
+    print(json.dumps(stats, indent=2), file=stream)
+
+
+def handle_plan(args: argparse.Namespace) -> None:
+    state, stats = load_state(seed=args.seed, persist=False)
+    schedule: list[str] = state["schedule"]  # type: ignore[assignment]
+    start_idx: int = state["index"]  # type: ignore[assignment]
+    total = len(schedule)
+
+    if start_idx >= total:
+        print(
+            f"Error: All {total} scheduled commit slots across "
+            f"{START_DATE.isoformat()}..{END_DATE.isoformat()} are exhausted.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    output_path = args.output or DEFAULT_COMMANDS_FILE
+    entries = [
+        (i + 1, total, schedule[i], f"<unique commit message {i + 1}>")
+        for i in range(start_idx, total)
+    ]
+    write_commands_file(output_path, entries, append=args.append)
+    print(
+        f"Wrote {len(entries)} planned commit command blocks "
+        f"(slots {start_idx + 1}..{total}) to {output_path}. No commands were executed."
+    )
+    if args.stats and stats is not None:
+        print_stats(stats, to_stdout=True)
+
+
+def handle_commit(args: argparse.Namespace) -> None:
+    msg = args.message.strip() if args.message is not None else ""
+    if not msg:
+        print(
+            f'Usage: python3 {SCRIPT_PATH} "<unique commit message>" [--execute] [--output FILE]',
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if args.execute and not os.path.isdir(".git"):
+        print("Error: Must be run from the repository root.", file=sys.stderr)
+        sys.exit(1)
+
+    state, stats = load_state(seed=args.seed, persist=args.execute)
+    used_messages: list[str] = state["used_messages"]  # type: ignore[assignment]
+    schedule: list[str] = state["schedule"]  # type: ignore[assignment]
+    idx: int = state["index"]  # type: ignore[assignment]
+
+    if msg.lower() in {m.lower() for m in used_messages}:
+        print(f"Error: Duplicate commit message rejected: '{msg}'", file=sys.stderr)
+        sys.exit(1)
+
+    if idx >= len(schedule):
+        print(
+            f"Error: All {len(schedule)} scheduled commit slots across "
+            f"{START_DATE.isoformat()}..{END_DATE.isoformat()} are exhausted.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    commit_dt = schedule[idx]
+
+    if not args.execute:
+        output_path = args.output or DEFAULT_COMMANDS_FILE
+        write_commands_file(
+            output_path,
+            [(idx + 1, len(schedule), commit_dt, msg)],
+            append=args.append,
+        )
+        print(
+            f"Dry run: wrote commands for slot [{idx + 1}/{len(schedule)}] at "
+            f"{commit_dt} to {output_path}. No commands were executed."
+        )
+        if args.stats and stats is not None:
+            print_stats(stats, to_stdout=True)
+        return
+
+    # Stage all working directory changes, excluding this helper script itself.
+    subprocess.run(["git", "add", "."], check=True)
+    subprocess.run(
+        ["git", "reset", "-q", "HEAD", "--", SCRIPT_PATH],
+        stderr=subprocess.DEVNULL,
+    )
+
+    if not has_staged_changes():
+        print(
+            "Error: No changes detected after `git add .`. Modify code before committing.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    env = os.environ.copy()
+    env["GIT_COMMITTER_DATE"] = commit_dt
+
+    subprocess.run(
+        ["git", "commit", "--no-verify", f"--date={commit_dt}", "-m", msg],
+        env=env,
+        check=True,
+    )
+
+    state["index"] = idx + 1
+    used_messages.append(msg)
+    save_state(state)
+
+    remaining = len(schedule) - (idx + 1)
+    print(
+        f"Committed [{idx + 1}/{len(schedule)}] at {commit_dt} ({remaining} slots remaining)"
+    )
+
+
+def main() -> None:
+    args = parse_args()
+
+    if args.execute and args.message is None:
+        print(
+            f'Error: --execute requires a commit message.\n'
+            f'Usage: python3 {SCRIPT_PATH} "<unique commit message>" --execute',
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if args.plan and args.message is not None:
+        print(
+            "Error: --plan cannot be combined with a commit message.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if args.plan:
+        handle_plan(args)
+        return
+
+    if args.message is not None:
+        handle_commit(args)
+        return
+
+    timestamps, stats = generate_timestamps(seed=args.seed)
+
+    iso_values = [ts.isoformat() for ts in timestamps]
+    if args.format == "json":
+        payload = json.dumps(iso_values, indent=2)
+    else:
+        payload = "\n".join(iso_values)
+
+    if args.output:
+        args.output.write_text(payload + "\n", encoding="utf-8")
+    else:
+        print(payload)
+
+    if args.stats:
+        print_stats(stats, to_stdout=bool(args.output))
+
+
+if __name__ == "__main__":
+    main()
