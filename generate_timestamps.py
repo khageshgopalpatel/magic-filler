@@ -320,6 +320,55 @@ def write_commands_file(
         output_path.write_text(content, encoding="utf-8")
 
 
+def generate_exact_count_schedule(
+    target_count: int,
+    seed: int | None = None,
+) -> tuple[list[str], dict[str, object]]:
+    """Generate exactly target_count chronological git timestamps across START_DATE..END_DATE."""
+    rng = random.Random(seed)
+    timestamps, stats = generate_timestamps(seed=rng.randint(0, 2**32 - 1))
+
+    if len(timestamps) < target_count:
+        best_ts, best_stats = timestamps, stats
+        for _ in range(200):
+            cand_ts, cand_stats = generate_timestamps(seed=rng.randint(0, 2**32 - 1))
+            if len(cand_ts) >= target_count:
+                timestamps, stats = cand_ts, cand_stats
+                break
+            if len(cand_ts) > len(best_ts):
+                best_ts, best_stats = cand_ts, cand_stats
+        else:
+            timestamps, stats = best_ts, best_stats
+
+    if len(timestamps) > target_count:
+        timestamps = sorted(rng.sample(timestamps, target_count))
+    elif len(timestamps) < target_count:
+        existing_set = set(timestamps)
+        candidate_days = [
+            START_DATE + timedelta(days=offset)
+            for offset in range((END_DATE - START_DATE).days + 1)
+            if (START_DATE + timedelta(days=offset)) not in PUBLIC_HOLIDAYS
+        ]
+        if not candidate_days:
+            print("Error: No non-holiday days available in date range.", file=sys.stderr)
+            sys.exit(1)
+        start_sec = START_TIME.hour * 3600 + START_TIME.minute * 60 + START_TIME.second
+        end_sec = END_TIME.hour * 3600 + END_TIME.minute * 60 + END_TIME.second
+        while len(timestamps) < target_count:
+            day = rng.choice(candidate_days)
+            sec = rng.randint(start_sec, end_sec)
+            ts = datetime.combine(day, time(0, 0, 0), tzinfo=TIMEZONE) + timedelta(seconds=sec)
+            if ts not in existing_set:
+                existing_set.add(ts)
+                timestamps.append(ts)
+        timestamps.sort()
+
+    stats["total_timestamps"] = len(timestamps)
+    stats["requested_count"] = target_count
+    schedule = [format_git_timestamp(ts) for ts in timestamps]
+    return schedule, stats
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -351,6 +400,12 @@ def parse_args() -> argparse.Namespace:
         "--plan",
         action="store_true",
         help="Write planned git commands for all generated timestamps to a file without running them.",
+    )
+    parser.add_argument(
+        "--count",
+        type=int,
+        default=None,
+        help="Exact number of commits to write when using --plan.",
     )
     parser.add_argument(
         "--append",
@@ -392,10 +447,16 @@ def print_stats(stats: dict[str, object], to_stdout: bool) -> None:
 
 
 def handle_plan(args: argparse.Namespace) -> None:
-    state, stats = load_state(seed=args.seed, persist=False)
-    schedule: list[str] = state["schedule"]  # type: ignore[assignment]
-    used_messages: list[str] = state["used_messages"]  # type: ignore[assignment]
-    start_idx: int = state["index"]  # type: ignore[assignment]
+    if args.count is not None and not STATE_FILE.exists():
+        schedule, stats = generate_exact_count_schedule(args.count, seed=args.seed)
+        used_messages: list[str] = []
+        start_idx = 0
+    else:
+        state, stats = load_state(seed=args.seed, persist=False)
+        schedule = state["schedule"]  # type: ignore[assignment]
+        used_messages = state["used_messages"]  # type: ignore[assignment]
+        start_idx = state["index"]  # type: ignore[assignment]
+
     total = len(schedule)
 
     if start_idx >= total:
@@ -407,21 +468,34 @@ def handle_plan(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     remaining = total - start_idx
-    extra_exclude: list[str] | None = None
-    if args.messages_file is not None:
-        unused = filter_unused_messages(load_messages(args.messages_file), used_messages)
-        if len(unused) < remaining:
+    if args.count is not None and STATE_FILE.exists():
+        if args.count > remaining:
             print(
-                f"Error: Not enough unused unique messages in {args.messages_file}: "
-                f"need {remaining}, found {len(unused)}.",
+                f"Error: Requested --count {args.count}, but only {remaining} slots "
+                f"remain in {STATE_FILE}.",
                 file=sys.stderr,
             )
             sys.exit(1)
-        messages_for_plan = unused[:remaining]
+        planned_count = args.count
+    else:
+        planned_count = remaining
+
+    extra_exclude: list[str] | None = None
+    if args.messages_file is not None:
+        unused = filter_unused_messages(load_messages(args.messages_file), used_messages)
+        if len(unused) < planned_count:
+            print(
+                f"Error: Not enough unused unique messages in {args.messages_file}: "
+                f"need {planned_count}, found {len(unused)}.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        messages_for_plan = unused[:planned_count]
         extra_exclude = [os.path.normpath(str(args.messages_file))]
     else:
         messages_for_plan = [
-            f"<unique commit message {i + 1}>" for i in range(start_idx, total)
+            f"<unique commit message {start_idx + offset + 1}>"
+            for offset in range(planned_count)
         ]
 
     output_path = args.output or DEFAULT_COMMANDS_FILE
@@ -437,7 +511,8 @@ def handle_plan(args: argparse.Namespace) -> None:
     )
     print(
         f"Wrote {len(entries)} planned commit command blocks "
-        f"(slots {start_idx + 1}..{total}) to {output_path}. No commands were executed."
+        f"(slots {start_idx + 1}..{start_idx + planned_count}) to {output_path}. "
+        "No commands were executed."
     )
     if args.stats and stats is not None:
         print_stats(stats, to_stdout=True)
@@ -559,6 +634,14 @@ def main() -> None:
             file=sys.stderr,
         )
         sys.exit(1)
+
+    if args.count is not None:
+        if not args.plan:
+            print("Error: --count can only be used with --plan.", file=sys.stderr)
+            sys.exit(1)
+        if args.count <= 0:
+            print("Error: --count must be a positive integer.", file=sys.stderr)
+            sys.exit(1)
 
     if args.plan and args.message is not None:
         print(

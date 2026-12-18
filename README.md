@@ -67,6 +67,9 @@ python3 generate_timestamps.py --plan --stats
 # Write the full schedule using messages from commit_messages.txt
 python3 generate_timestamps.py --plan --messages-file commit_messages.txt --seed 42 --output ../my_plan.sh --stats
 
+# Write an exact number of commits to planned_commands.sh
+python3 generate_timestamps.py --plan --count 490 --messages-file commit_messages.txt --seed 42 --stats
+
 # Dry-run just the next single commit slot (manual message)
 python3 generate_timestamps.py "feat: your unique commit message"
 
@@ -156,6 +159,7 @@ Edit the constants at the top of `generate_timestamps.py` to tune the schedule:
 | `--messages-file PATH` | Read unique commit messages (one per line) and pick unused ones automatically (cannot be combined with positional `message`) |
 | `--execute` | Execute the git commit for the next scheduled slot (requires `message` or `--messages-file`) |
 | `--plan` | Write planned commands for all remaining slots without executing them |
+| `--count INT` | Exact number of commits to write when using `--plan` |
 | `--append` | Append to the commands output file instead of overwriting it |
 | `--seed INT` | Optional random seed for reproducible output |
 | `--format {text,json}` | Timestamp format in generator mode (default: `text`) |
