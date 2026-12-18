@@ -2,7 +2,8 @@
 """Generate random working-day timestamps (Jan-Oct 2026) and backdated git commits.
 
 Rules:
-- Skips Saturdays, Sundays, and listed public holidays.
+- Usually skips Saturdays and Sundays, occasionally including them
+  (controlled by WEEKEND_INCLUDE_PROB), and always skips listed public holidays.
 - Deliberately skips some working days, occasionally 2 consecutive working
   days, but never more than 2 consecutive working days in a row.
 - For each active day, generates 2 to 5 unique, sorted timestamps (weighted
@@ -43,6 +44,9 @@ TIMEZONE = timezone(timedelta(hours=5, minutes=30))  # IST (+05:30)
 # Timestamp counts per active day (min 2, max 5), weighted toward 2-3.
 TIMESTAMP_COUNTS = [2, 3, 4, 5]
 TIMESTAMP_COUNT_WEIGHTS = [35, 35, 18, 12]
+
+# Probability of including a Saturday or Sunday (non-holiday).
+WEEKEND_INCLUDE_PROB = 0.20
 
 # Probability of skipping a working day when the previous working day was active.
 SKIP_DAY_PROB = 0.15
@@ -107,6 +111,7 @@ def generate_timestamps(
     stats = {
         "total_days": 0,
         "weekends_skipped": 0,
+        "weekend_days_included": 0,
         "holidays_skipped": 0,
         "working_days": 0,
         "active_days": 0,
@@ -121,13 +126,20 @@ def generate_timestamps(
     while current <= end_date:
         stats["total_days"] += 1
 
-        if current.weekday() >= 5:  # Saturday=5, Sunday=6
-            stats["weekends_skipped"] += 1
+        if current in holidays:
+            stats["holidays_skipped"] += 1
             current += timedelta(days=1)
             continue
 
-        if current in holidays:
-            stats["holidays_skipped"] += 1
+        if current.weekday() >= 5:  # Saturday=5, Sunday=6
+            if rng.random() < WEEKEND_INCLUDE_PROB:
+                day_ts = generate_day_timestamps(current, rng)
+                timestamps.extend(day_ts)
+                stats["weekend_days_included"] += 1
+                stats["active_days"] += 1
+                stats["count_distribution"][len(day_ts)] += 1
+            else:
+                stats["weekends_skipped"] += 1
             current += timedelta(days=1)
             continue
 
